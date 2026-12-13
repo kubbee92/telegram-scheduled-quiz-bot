@@ -18,7 +18,37 @@ log = logging.getLogger(__name__)
 UTC = timezone.utc
 
 
+def subjects_for(day, rng):
+    """Pick the subjects to post on `day`: a fair random rotation.
+
+    Subjects are ranked by how many quizzes they were actually posted in the last
+    FAIRNESS_DAYS days (fewest first), ties broken at random, and the first
+    QUIZZES_PER_DAY are used. Subjects with no questions left go to the back, so they
+    only get a slot when too few subjects have questions.
+    """
+    n = min(config.QUIZZES_PER_DAY, len(config.SUBJECTS))
+    since = day - timedelta(days=config.FAIRNESS_DAYS)
+    with db.tx() as cur:
+        cur.execute(
+            """SELECT subject, count(*) AS n FROM schedule
+               WHERE day >= %s AND day < %s AND status IN ('sent', 'unconfirmed')
+               GROUP BY subject""",
+            (since, day),
+        )
+        posted = {r["subject"]: r["n"] for r in cur.fetchall()}
+    counts = db.queue_counts()
+    has_questions = {s: counts.get(s, {}).get("pending", 0) > 0 for s in config.SUBJECTS}
+    ranked = sorted(config.SUBJECTS,
+                    key=lambda s: (not has_questions[s], posted.get(s, 0), rng.random()))
+    return ranked[:n]
+
+
 def plan_slots(day, now, rng, n):
+    """`n` random post times for `day`: inside the window, at least MIN_GAP apart.
+
+    If the schedule is created late (service was down), the window starts at
+    `now` instead and may stretch slightly past WINDOW_END.
+    """
     start = datetime.combine(day, config.WINDOW_START, tzinfo=config.ADDIS_TZ)
     end = datetime.combine(day, config.WINDOW_END, tzinfo=config.ADDIS_TZ)
     start = max(start, now + timedelta(minutes=1))
@@ -26,10 +56,13 @@ def plan_slots(day, now, rng, n):
     free = (end - start) - gap * (n - 1)
     if free <= timedelta(0):
         return [start + gap * i for i in range(n)]
+    # n random points in the free span, then spread by i*gap -> gaps >= MIN_GAP.
     offsets = sorted(rng.uniform(0, free.total_seconds()) for _ in range(n))
     return [start + timedelta(seconds=o) + gap * i for i, o in enumerate(offsets)]
 
+
 def ensure_schedule(now, rng):
+    """Create today's slots once. Returns 'planned', 'late' or None (already existed)."""
     day = now.astimezone(config.ADDIS_TZ).date()
     end = datetime.combine(day, config.WINDOW_END, tzinfo=config.ADDIS_TZ)
     late = now >= end
@@ -38,20 +71,15 @@ def ensure_schedule(now, rng):
         cur.execute("SELECT count(*) AS n FROM schedule WHERE day = %s", (day,))
         if cur.fetchone()["n"]:
             return None
-        
-        # Plan 1 question for all subjects scheduled for today
-        base_subjects = config.SCHEDULE_BY_WEEKDAY[day.weekday()]
-        subjects = list(base_subjects)
-        
-        # Plan times for all scheduled questions
-        times = plan_slots(day, now, rng, len(subjects))
-        
-        for slot_idx, subject in enumerate(subjects, start=1):
-            t = times[slot_idx - 1]
+        subjects = subjects_for(day, rng)
+        if not subjects:
+            return None
+        rng.shuffle(subjects)  # random order of subjects through the evening
+        for i, (subject, t) in enumerate(zip(subjects, plan_slots(day, now, rng, len(subjects))), start=1):
             cur.execute(
                 """INSERT INTO schedule (day, slot, subject, planned_at, status)
                    VALUES (%s, %s, %s, %s, %s) ON CONFLICT (day, slot) DO NOTHING""",
-                (day, slot_idx, subject, t, "missed" if late else "planned"),
+                (day, i, subject, t, "missed" if late else "planned"),
             )
     return "late" if late else "planned"
 
@@ -108,9 +136,8 @@ def _recover_stale(now, alerts):
 
 def _process_slot(slot, now, tg, alerts, summary):
     subject, day = slot["subject"], slot["day"]
-    topics = db.get_topics(subject)
-    
-    if not topics:
+    topic = db.get_topic(subject)
+    if topic is None:
         alerts.once(
             day, subject, "no_topic",
             f"⚙️ No group topic is set for {_name(subject)}. Open that topic in the group and "
@@ -132,34 +159,20 @@ def _process_slot(slot, now, tg, alerts, summary):
         summary["blocked"] += 1
         return
 
-    success_count = 0
-    last_error = None
-    unconfirmed = False
-    
-    # Loop through all registered groups and send the quiz to each
-    for topic in topics:
-        try:
-            tg.send_quiz(topic["chat_id"], topic["thread_id"], q)
-            success_count += 1
-        except TelegramError as e:
-            last_error = e
-            if not e.definitive:
-                unconfirmed = True
-                log.error("send outcome unknown for slot %s: %s", slot["id"], e)
-
-    # If it failed to send to ALL groups
-    if success_count == 0:
-        if unconfirmed:
+    try:
+        tg.send_quiz(topic["chat_id"], topic["thread_id"], q)
+    except TelegramError as e:
+        if not e.definitive:
+            log.error("send outcome unknown for slot %s: %s", slot["id"], e)
             summary["unconfirmed"] += 1
             return  # stays 'sending'; _recover_stale reports it after STALE_AFTER
-            
-        status = db.release_claim(slot["id"], q["id"], str(last_error), burn_question=not _is_config_error(last_error))
+        status = db.release_claim(slot["id"], q["id"], str(e), burn_question=not _is_config_error(e))
         if status == "failed":
             summary["failed"] += 1
             alerts.once(
                 day, subject, "failed",
                 f"🚫 I couldn't post the {_name(subject)} quiz after {config.MAX_ATTEMPTS} "
-                f"attempts.\nTelegram said: {last_error}\n"
+                f"attempts.\nTelegram said: {e}\n"
                 f"Check that the bot is an admin of the group and the topic still exists.",
             )
         return
@@ -168,15 +181,15 @@ def _process_slot(slot, now, tg, alerts, summary):
     summary["sent"] += 1
 
     remaining = db.pending_count(subject)
-    if remaining < config.QUESTIONS_PER_DAY:
-        weekday = day.strftime("%A")
+    if remaining < config.LOW_QUEUE_QUESTIONS:
         if remaining == 0:
-            text = (f"📭 The {_name(subject)} queue is now empty. Next {weekday}'s quiz needs "
-                    f"{config.QUESTIONS_PER_DAY} new questions — please upload more.")
+            text = (f"📭 The {_name(subject)} queue is now empty. {_name(subject)} quizzes "
+                    f"can't go out — please upload more {_name(subject)} questions.")
         else:
-            text = (f"⚠️ The {_name(subject)} queue is running low ({remaining} left). Next {weekday}'s "
-                    f"quiz needs {config.QUESTIONS_PER_DAY} questions.")
-        alerts.once(day, subject, "low_queue", text)
+            days = config.days_covered(remaining)
+            text = (f"⚠️ Only {remaining} {_name(subject)} question{'s' if remaining != 1 else ''} "
+                    f"left (about {days} day{'s' if days != 1 else ''}). Please upload more.")
+        alerts.once(day, subject, f"low{remaining}", text)
 
 
 def run_tick(now=None, tg=None, rng=None):
@@ -193,18 +206,35 @@ def run_tick(now=None, tg=None, rng=None):
     _recover_stale(now, alerts)
 
     day = now.astimezone(config.ADDIS_TZ).date()
-    if ensure_schedule(now, rng) == "late":
+    planned = ensure_schedule(now, rng)
+    if planned == "late":
         alerts.once(
-            day, "System", "missed",
-            "⏰ The service woke up late, so today's scheduled quizzes were skipped."
+            day, "all", "late_start",
+            "⏰ The service only woke up after today's quiz window, so today's quizzes were "
+            "skipped. (Is the cron ping running every 5 minutes?)",
         )
-
-    for m in db.expire_old_slots(now):
-        # Skip the "missed" notice if an earlier alert already explains it.
-        if not db.has_alert(m["day"], m["subject"], ("empty", "no_topic", "failed", "missed")):
+    elif planned == "planned":
+        counts = db.queue_counts()
+        empty = [s for s in config.SUBJECTS if counts.get(s, {}).get("pending", 0) == 0]
+        if empty:
             alerts.once(
-                m["day"], m["subject"], "missed",
-                f"⏰ A {_name(m['subject'])} quiz was not posted in time and was skipped. "
+                day, "all", "empty_subjects",
+                f"📭 No questions left for: {', '.join(_name(s) for s in empty)}. They won't get "
+                f"a quiz until you upload more.",
+            )
+
+    # One combined notice per day for quizzes that were not posted in time,
+    # leaving out subjects that an earlier alert (empty / no topic / failed) already explains.
+    missed = {}
+    for m in db.expire_old_slots(now):
+        if not db.has_alert(m["day"], m["subject"], ("empty", "no_topic", "failed")):
+            missed.setdefault(m["day"], []).append(m["subject"])
+    for m_day, subjects in missed.items():
+        names = ", ".join(sorted({_name(s) for s in subjects}))
+        if not db.has_alert(m_day, "all", ("late_start",)):
+            alerts.once(
+                m_day, "all", f"missed:{names}",
+                f"⏰ These quizzes were not posted in time and were skipped: {names}. "
                 f"(Is the cron ping running every 5 minutes?)",
             )
 
