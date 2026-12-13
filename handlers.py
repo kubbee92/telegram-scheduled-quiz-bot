@@ -18,8 +18,9 @@ HELP = (
     "• /template — Excel template\n\n"
     "In the group, inside each subject's topic, send: /settopic <subject>\n"
     "Subjects: " + ", ".join(config.SUBJECTS) + "\n\n"
-    f"Schedule: every day, {config.QUESTIONS_PER_SUBJECT} question per subject "
-    f"({len(config.SUBJECTS)} quizzes a day), at random times between "
+    f"Schedule: every day, {config.QUIZZES_PER_DAY} quizzes (1 question each) on "
+    f"{min(config.QUIZZES_PER_DAY, len(config.SUBJECTS))} of the {len(config.SUBJECTS)} subjects, "
+    f"picked at random but evenly over time, at random times between "
     f"{config.WINDOW_START:%H:%M} and {config.WINDOW_END:%H:%M}."
 )
 
@@ -118,8 +119,8 @@ def _queue_text():
     lines = ["📚 Questions left per subject"]
     for subject in config.SUBJECTS:
         left = counts.get(subject, {}).get("pending", 0)
-        days = left // config.QUESTIONS_PER_SUBJECT
-        flag = "⚠️ " if left < config.LOW_QUEUE_DAYS * config.QUESTIONS_PER_SUBJECT else ""
+        days = config.days_covered(left)
+        flag = "⚠️ " if left < config.LOW_QUEUE_QUESTIONS else ""
         lines.append(f"{flag}{subject.capitalize()}: {left} left ≈ {days} day{'s' if days != 1 else ''}")
     return "\n".join(lines)
 
