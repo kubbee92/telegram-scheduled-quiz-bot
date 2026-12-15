@@ -243,14 +243,20 @@ def resolve_stale(slot_id, question_id):
             cur.execute("UPDATE questions SET status = 'sent' WHERE id = %s", (question_id,))
 
 
+
 def expire_old_slots(now):
+    local_day = now.astimezone(config.ADDIS_TZ).date()
     with tx() as cur:
         cur.execute(
             """UPDATE schedule SET status = 'missed'
-               WHERE status = 'planned' AND planned_at < %s RETURNING day, subject""",
-            (now - config.GRACE,),
+               WHERE status = 'planned'
+               AND planned_at < %s
+               AND day < %s
+               RETURNING day, subject""",
+            (now - config.GRACE, local_day),
         )
         return cur.fetchall()
+
 
 
 def due_slots(now):
