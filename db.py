@@ -98,12 +98,22 @@ def set_topic(subject, chat_id, thread_id):
                    thread_id = EXCLUDED.thread_id""",
             (subject, chat_id, thread_id),
         )
-
 def get_topics(subject):
     with tx() as cur:
-        cur.execute("SELECT chat_id, thread_id FROM topics WHERE subject = %s", (subject,))
+        cur.execute(
+            "SELECT chat_id, thread_id FROM topics WHERE subject = %s",
+            (subject,),
+        )
         return cur.fetchall()
 
+
+def get_topic(subject):
+    with tx() as cur:
+        cur.execute(
+            "SELECT chat_id, thread_id FROM topics WHERE subject = %s",
+            (subject,),
+        )
+        return cur.fetchone()
 
 def all_topics():
     with tx() as cur:
