@@ -93,7 +93,9 @@ def set_topic(subject, chat_id, thread_id):
         cur.execute(
             """INSERT INTO topics (subject, chat_id, thread_id)
                VALUES (%s, %s, %s)
-               ON CONFLICT (subject, chat_id) DO UPDATE SET thread_id = EXCLUDED.thread_id""",
+               ON CONFLICT (subject) DO UPDATE
+               SET chat_id = EXCLUDED.chat_id,
+                   thread_id = EXCLUDED.thread_id""",
             (subject, chat_id, thread_id),
         )
 
